@@ -14,7 +14,7 @@
  * replacement never dies of EADDRINUSE while the old socket is still held.
  */
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 
@@ -130,6 +130,56 @@ export function nodeExecutable({
 }
 
 /**
+ * Read the plugin activation failures out of one host process's stderr.
+ *
+ * The CLI writes one `warning: N entries did not activate` header followed by
+ * one `<id> (<name>): <detail>` line per inactive entry; a failed entry's detail
+ * continues on unindented lines, so the scan keeps looking for entry lines until
+ * it has the reported count.
+ * @param text - captured stderr of a host process.
+ * @returns the declared count and the inactive entries in report order.
+ */
+export function inactivePlugins(text) {
+  const lines = String(text ?? '').split('\n')
+  const start = lines.findIndex(line => /: warning: \d+ entr(?:y|ies) did not activate/u.test(line))
+  if (start === -1) return { declared: 0, entries: [] }
+  const header = /: warning: (\d+) entr(?:y|ies) did not activate/u.exec(lines[start])
+  const declared = Number(header?.[1] ?? 0)
+  const entries = []
+  for (const line of lines.slice(start + 1)) {
+    const match = /^(\S+) \(([^)]*)\): /u.exec(line)
+    if (match === null) continue
+    entries.push({ id: match[1], name: match[2] })
+    if (entries.length >= declared) break
+  }
+  return { declared, entries }
+}
+
+/**
+ * The activation report of the start-up this process belongs to.
+ *
+ * The detached helper records the replacement's stderr and passes its path
+ * here, so a host started by a restart can answer for the composition that
+ * produced it. A host started from a terminal has no such log.
+ * @returns whether the report was read, the log path, and the inactive entries.
+ */
+export function pluginStatus() {
+  const log = process.env.DSH_RESTART_LOG_ERR
+  if (typeof log !== 'string' || log === '') {
+    return { checked: false, reason: 'this process was not started by the dsh-restart helper' }
+  }
+  let text
+  try {
+    text = readFileSync(log, 'utf8')
+  }
+  catch (error) {
+    return { checked: false, reason: `cannot read ${log}: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  const { declared, entries } = inactivePlugins(text)
+  return { checked: true, log, declared, inactive: entries }
+}
+
+/**
  * This process's own launch invocation, in the shape the detached helper
  * replays. A `bin.js`/`bin.ts`/`dsh` entry is relaunched through the running
  * Node binary with the same exec arguments and absolute entry, because a
@@ -210,7 +260,8 @@ export function helperSource(launch, logOut, logErr, port) {
     '  try {',
     '    const out = fs.openSync(logOut, "a")',
     '    const err = fs.openSync(logErr, "a")',
-    '    child = spawn(file, args, { cwd: cwd === null ? undefined : cwd, detached: true, stdio: ["ignore", out, err], shell: viaShell })',
+    '    const env = Object.assign({}, process.env, { DSH_RESTART_LOG_ERR: logErr })',
+    '    child = spawn(file, args, { cwd: cwd === null ? undefined : cwd, detached: true, stdio: ["ignore", out, err], shell: viaShell, env })',
     '    child.on("error", (error) => note(`could not start the replacement: ${error && error.message ? error.message : error}`))',
     '    child.unref()',
     '  } catch (error) {',
@@ -301,6 +352,7 @@ function statusHandler(req, res) {
     startedAt: STARTED_AT,
     uptimeMs: Math.round(process.uptime() * 1000),
     port: servingPort(req),
+    plugins: pluginStatus(),
   })
 }
 

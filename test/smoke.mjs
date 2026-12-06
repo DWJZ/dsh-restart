@@ -6,7 +6,7 @@
  * The render assertion needs React, resolved from a DSH checkout; set
  * `DSH_CHECKOUT` to that checkout's root, or it is skipped.
  */
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -102,6 +102,36 @@ check('sameOriginLoopback rejects a forwarded peer', host.sameOriginLoopback(req
 check('sameOriginLoopback rejects a non-loopback peer', host.sameOriginLoopback(request({ socket: { remoteAddress: '10.0.0.5' } })) === false)
 check('servingPort reads the Host authority', host.servingPort(request()) === 3080)
 check('servingPort is null without a port', host.servingPort(request({ headers: { host: 'dsh.invalid', origin: 'http://dsh.invalid' } })) === null)
+
+console.log('plugin activation report')
+const activationLog = join(tmpdir(), `dsh-restart-activation-${String(process.pid)}.log`)
+writeFileSync(activationLog, [
+  '[dsh-restart] scheduled pid=1 helper=2 port=3080',
+  'dsh: warning: 2 entries did not activate',
+  'dsh-reflection (dsh-reflection): failed to import: file:///x/lib/index.mjs:6',
+  "import { appendPluginRecord } from '@deepseek-ai/dsh-session'",
+  '         ^^^^^^^^^^^^^^^^^^',
+  'SyntaxError: The requested module does not provide an export named appendPluginRecord',
+  'dsh-allow (dsh-allow): failed to import: file:///y/src/index.js:24',
+  'TypeError: the card never mounted',
+  '[llm-deepseek-account] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)',
+].join('\n'))
+const inactive = host.inactivePlugins(readFileSync(activationLog, 'utf8'))
+check('inactivePlugins reads the reported count', inactive.declared === 2, JSON.stringify(inactive))
+check('inactivePlugins names every inactive plugin',
+  JSON.stringify(inactive.entries.map(entry => entry.id)) === JSON.stringify(['dsh-reflection', 'dsh-allow']),
+  JSON.stringify(inactive.entries))
+check('inactivePlugins skips error detail lines', inactive.entries.every(entry => entry.name === entry.id))
+check('inactivePlugins reports a clean start',
+  host.inactivePlugins('dsh web: http://127.0.0.1:3080/\n').entries.length === 0)
+process.env.DSH_RESTART_LOG_ERR = activationLog
+const pluginStatus = host.pluginStatus()
+check('pluginStatus reads the log the helper passed',
+  pluginStatus.checked === true && pluginStatus.inactive.length === 2, JSON.stringify(pluginStatus))
+delete process.env.DSH_RESTART_LOG_ERR
+check('pluginStatus explains a terminal launch cannot be checked',
+  host.pluginStatus().checked === false)
+rmSync(activationLog, { force: true })
 
 console.log('client half')
 const found = findReact()
